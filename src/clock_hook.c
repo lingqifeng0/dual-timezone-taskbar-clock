@@ -1,8 +1,10 @@
 /*
- * Dual-zone taskbar clock: narrow, version-checked IAT hook.
+ * Dual-zone taskbar clock: dynamic, version-independent IAT hook for SystemTray.dll.
  * This DLL is loaded into Explorer by the companion controller. It does not
- * modify files on disk. This build deliberately supports only a checked copy
- * of Windows 11's SystemTray.dll; unknown builds are rejected unchanged.
+ * modify files on disk or rely on hardcoded SystemTray.dll hashes/RVAs.
+ * Instead, it dynamically parses SystemTray.dll's PE import table and scans
+ * executable sections for verified indirect IAT calls (FF 15) to
+ * GetTimeFormatEx, GetDateFormatEx, and ScheduleNextUpdate's GetLocalTime.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -10,6 +12,14 @@
 #include <string.h>
 #include <wchar.h>
 #include <strsafe.h>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#pragma intrinsic(_ReturnAddress)
+#define CALLER_ADDRESS() _ReturnAddress()
+#else
+#define CALLER_ADDRESS() __builtin_return_address(0)
+#endif
 
 #define STATUS_OK 0
 #define STATUS_BAD_ARGUMENT 1
@@ -20,6 +30,8 @@
 #define STATUS_PROTECT_FAILED 6
 #define STATUS_MONITOR_FAILED 7
 #define STATUS_INVALID_TIMEZONE 8
+
+#define MAX_CALL_SITES 64
 
 typedef struct ClockOptions {
     DWORD size;
@@ -42,9 +54,22 @@ typedef struct ClockOptions {
 #endif
 } ClockOptions;
 
-typedef int (WINAPI *FormatTimeFn)(LPCWSTR,DWORD,const SYSTEMTIME*,LPCWSTR,LPWSTR,int);
-typedef int (WINAPI *FormatDateFn)(LPCWSTR,DWORD,const SYSTEMTIME*,LPCWSTR,LPWSTR,int,LPCWSTR);
+typedef int (WINAPI *FormatTimeFn)(LPCWSTR, DWORD, const SYSTEMTIME *, LPCWSTR, LPWSTR, int);
+typedef int (WINAPI *FormatDateFn)(LPCWSTR, DWORD, const SYSTEMTIME *, LPCWSTR, LPWSTR, int, LPCWSTR);
 typedef VOID (WINAPI *LocalTimeFn)(LPSYSTEMTIME);
+
+typedef struct DiscoveryResult {
+    PVOID volatile *time_slot;
+    PVOID volatile *date_slot;
+    PVOID volatile *local_slot;
+    PVOID volatile *sys_time_slot;
+    uintptr_t time_returns[MAX_CALL_SITES];
+    size_t time_return_count;
+    uintptr_t date_returns[MAX_CALL_SITES];
+    size_t date_return_count;
+    uintptr_t schedule_returns[MAX_CALL_SITES];
+    size_t schedule_return_count;
+} DiscoveryResult;
 
 static FormatTimeFn g_original_time;
 static FormatDateFn g_original_date;
@@ -53,6 +78,12 @@ static PVOID volatile *g_time_slot;
 static PVOID volatile *g_date_slot;
 static PVOID volatile *g_local_slot;
 static HMODULE g_tray;
+static uintptr_t g_time_returns[MAX_CALL_SITES];
+static size_t g_time_return_count;
+static uintptr_t g_date_returns[MAX_CALL_SITES];
+static size_t g_date_return_count;
+static uintptr_t g_schedule_returns[MAX_CALL_SITES];
+static size_t g_schedule_return_count;
 static ClockOptions g_options;
 static DYNAMIC_TIME_ZONE_INFORMATION g_target_zone;
 static DYNAMIC_TIME_ZONE_INFORMATION g_local_zone;
@@ -63,20 +94,10 @@ static volatile LONG g_inflight;
 static unsigned long long g_generation;
 static HANDLE g_stop_event;
 static SRWLOCK g_lock = SRWLOCK_INIT;
+
 #ifdef CLOCK_DIAGNOSTICS
 static volatile LONG diag_time_all, diag_time_match, diag_date_all, diag_date_match;
 static volatile LONG diag_last_time_rva, diag_last_date_rva;
-#endif
-
-#ifndef CLOCK_TEST
-/* Call-site offsets verified against SystemTray.dll build 26200.9711.
- * The on-disk SHA-256 and the in-memory image header are checked by the
- * controller and DLL respectively. Every instruction is verified to address
- * the expected import slot before the hook can be enabled. */
-static const DWORD TIME_CALLS[] = {0xDA7F3,0xDABC7,0xDB043,0xDB05B,0x1322F7,0x13259F,0x1325B7};
-static const DWORD DATE_CALLS[] = {0xDEA77,0xDEC41,0xDEC83,0xDF1E2,0x13520E,0x1353CC,0x135409};
-/* GetLocalTime in the two verified ScheduleNextUpdate implementations. */
-static const DWORD SCHEDULE_CALLS[] = {0xDD0CB,0x1343BF};
 #endif
 
 static int copy_result(const WCHAR *text, LPWSTR output, int capacity) {
@@ -90,18 +111,17 @@ static int copy_result(const WCHAR *text, LPWSTR output, int capacity) {
     return (int)length;
 }
 
-static BOOL is_clock_call(void *return_address, BOOL is_time) {
-#ifdef CLOCK_TEST
-    return (uintptr_t)return_address == (is_time ? g_options.test_time_return : g_options.test_date_return);
-#else
-    const DWORD *list = is_time ? TIME_CALLS : DATE_CALLS;
-    size_t count = is_time ? sizeof(TIME_CALLS)/sizeof(TIME_CALLS[0]) : sizeof(DATE_CALLS)/sizeof(DATE_CALLS[0]);
-    uintptr_t address = (uintptr_t)return_address, base = (uintptr_t)g_tray;
+static BOOL match_return_list(void *return_address, const uintptr_t *list, size_t count) {
+    uintptr_t address = (uintptr_t)return_address;
     for (size_t i = 0; i < count; ++i) {
-        if (address == base + list[i] + 6) return TRUE;
+        if (address == list[i]) return TRUE;
     }
     return FALSE;
-#endif
+}
+
+static BOOL is_clock_call(void *return_address, BOOL is_time) {
+    if (is_time) return match_return_list(return_address, g_time_returns, g_time_return_count);
+    return match_return_list(return_address, g_date_returns, g_date_return_count);
 }
 
 static BOOL find_timezone(const WCHAR *id, DYNAMIC_TIME_ZONE_INFORMATION *result) {
@@ -170,29 +190,24 @@ static BOOL render_line(BOOL upper, WCHAR *line, size_t capacity) {
     return TRUE;
 }
 
-/* The original scheduler uses 60 - wSecond when Windows' own seconds option
- * is off. Restrict the changed value to its two verified call sites, giving a
- * one-second interval without changing the Windows setting or writing the
- * registry repeatedly. All other callers receive the actual local time. */
+/* The original scheduler computes (60 - wSecond) * 10,000,000 when Windows'
+ * own seconds option is off. Restrict the adjusted wSecond = 59 strictly to
+ * verified ScheduleNextUpdate call sites, giving a 1-second refresh interval
+ * without changing Windows' registry settings. All other callers get exact time. */
 static VOID WINAPI hooked_local(LPSYSTEMTIME time) {
-    void *caller = __builtin_return_address(0);
+    void *caller = CALLER_ADDRESS();
     InterlockedIncrement(&g_inflight);
     g_original_local(time);
     if (time && InterlockedCompareExchange(&g_active, 0, 0) && g_options.reserved == 1) {
-#ifdef CLOCK_TEST
-        if ((uintptr_t)caller == g_options.test_local_return) time->wSecond = 59;
-#else
-        uintptr_t address = (uintptr_t)caller, base = (uintptr_t)g_tray;
-        for (size_t i = 0; i < sizeof(SCHEDULE_CALLS)/sizeof(SCHEDULE_CALLS[0]); ++i)
-            if (address == base + SCHEDULE_CALLS[i] + 6) { time->wSecond = 59; break; }
-#endif
+        if (match_return_list(caller, g_schedule_returns, g_schedule_return_count))
+            time->wSecond = 59;
     }
     InterlockedDecrement(&g_inflight);
 }
 
 static int WINAPI hooked_time(LPCWSTR locale, DWORD flags, const SYSTEMTIME *time,
                               LPCWSTR format, LPWSTR result, int length) {
-    void *caller = __builtin_return_address(0);
+    void *caller = CALLER_ADDRESS();
     InterlockedIncrement(&g_inflight);
 #ifdef CLOCK_DIAGNOSTICS
     InterlockedIncrement(&diag_time_all);
@@ -215,7 +230,7 @@ static int WINAPI hooked_time(LPCWSTR locale, DWORD flags, const SYSTEMTIME *tim
 
 static int WINAPI hooked_date(LPCWSTR locale, DWORD flags, const SYSTEMTIME *date,
                               LPCWSTR format, LPWSTR result, int length, LPCWSTR calendar) {
-    void *caller = __builtin_return_address(0);
+    void *caller = CALLER_ADDRESS();
     InterlockedIncrement(&g_inflight);
 #ifdef CLOCK_DIAGNOSTICS
     InterlockedIncrement(&diag_date_all);
@@ -236,49 +251,149 @@ static int WINAPI hooked_date(LPCWSTR locale, DWORD flags, const SYSTEMTIME *dat
     return ret;
 }
 
-static BOOL find_imports(HMODULE module) {
+static BOOL get_nt_headers(HMODULE module, IMAGE_NT_HEADERS64 **out_nt, DWORD *out_image_size) {
+    if (!module) return FALSE;
     BYTE *base = (BYTE *)module;
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    if (dos->e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) || dos->e_lfanew > 0x10000) return FALSE;
     IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return FALSE;
-#ifndef CLOCK_TEST
-    if (nt->FileHeader.TimeDateStamp != 0x6aa9e58a || nt->OptionalHeader.SizeOfImage != 0x20a000) return FALSE;
-#endif
-    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return FALSE;
-    IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + rva);
-    for (; desc->Name; ++desc) {
-        if (!desc->OriginalFirstThunk) continue;
-        IMAGE_THUNK_DATA64 *names = (IMAGE_THUNK_DATA64 *)(base + desc->OriginalFirstThunk);
-        IMAGE_THUNK_DATA64 *slots = (IMAGE_THUNK_DATA64 *)(base + desc->FirstThunk);
-        for (; names->u1.AddressOfData; ++names, ++slots) {
-            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *by_name = (IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData);
-            if (strcmp((char *)by_name->Name, "GetTimeFormatEx") == 0)
-                g_time_slot = (PVOID volatile *)&slots->u1.Function;
-            if (strcmp((char *)by_name->Name, "GetDateFormatEx") == 0)
-                g_date_slot = (PVOID volatile *)&slots->u1.Function;
-            if (strcmp((char *)by_name->Name, "GetLocalTime") == 0)
-                g_local_slot = (PVOID volatile *)&slots->u1.Function;
-        }
-    }
-    return g_time_slot && g_date_slot;
-}
-
-#ifndef CLOCK_TEST
-static BOOL validate_calls(const DWORD *calls, size_t count, PVOID volatile *slot) {
-    BYTE *base = (BYTE *)g_tray;
-    for (size_t i = 0; i < count; ++i) {
-        BYTE *instruction = base + calls[i];
-        int32_t displacement;
-        if (instruction[0] != 0xff || instruction[1] != 0x15) return FALSE;
-        memcpy(&displacement, instruction + 2, sizeof(displacement));
-        if ((void *)(instruction + 6 + displacement) != (void *)slot) return FALSE;
-    }
+    DWORD image_size = nt->OptionalHeader.SizeOfImage;
+    if (image_size <= (DWORD)dos->e_lfanew + (DWORD)sizeof(IMAGE_NT_HEADERS64)) return FALSE;
+    *out_nt = nt;
+    *out_image_size = image_size;
     return TRUE;
 }
-#endif
+
+static BOOL find_imports(HMODULE module, DiscoveryResult *out) {
+    IMAGE_NT_HEADERS64 *nt = NULL;
+    DWORD image_size = 0;
+    if (!get_nt_headers(module, &nt, &image_size)) return FALSE;
+    BYTE *base = (BYTE *)module;
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!rva || rva + sizeof(IMAGE_IMPORT_DESCRIPTOR) > image_size) return FALSE;
+
+    for (DWORD desc_rva = rva; desc_rva + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= image_size;
+         desc_rva += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        IMAGE_IMPORT_DESCRIPTOR *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + desc_rva);
+        if (!desc->Name) break;
+        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
+        DWORD oft = desc->OriginalFirstThunk;
+        DWORD ft = desc->FirstThunk;
+        for (DWORD offset = 0;
+             oft + offset + sizeof(IMAGE_THUNK_DATA64) <= image_size &&
+             ft + offset + sizeof(IMAGE_THUNK_DATA64) <= image_size;
+             offset += sizeof(IMAGE_THUNK_DATA64)) {
+            IMAGE_THUNK_DATA64 *name_thunk = (IMAGE_THUNK_DATA64 *)(base + oft + offset);
+            IMAGE_THUNK_DATA64 *slot_thunk = (IMAGE_THUNK_DATA64 *)(base + ft + offset);
+            if (!name_thunk->u1.AddressOfData) break;
+            if (IMAGE_SNAP_BY_ORDINAL64(name_thunk->u1.Ordinal)) continue;
+            ULONGLONG name_rva = name_thunk->u1.AddressOfData;
+            if (name_rva + 3 >= image_size) continue;
+            IMAGE_IMPORT_BY_NAME *by_name = (IMAGE_IMPORT_BY_NAME *)(base + (DWORD)name_rva);
+            const char *name = (const char *)by_name->Name;
+            size_t max_len = (size_t)(image_size - (DWORD)name_rva - 2);
+            if (!memchr(name, 0, max_len)) continue;
+            if (strcmp(name, "GetTimeFormatEx") == 0)
+                out->time_slot = (PVOID volatile *)&slot_thunk->u1.Function;
+            else if (strcmp(name, "GetDateFormatEx") == 0)
+                out->date_slot = (PVOID volatile *)&slot_thunk->u1.Function;
+            else if (strcmp(name, "GetLocalTime") == 0)
+                out->local_slot = (PVOID volatile *)&slot_thunk->u1.Function;
+            else if (strcmp(name, "GetSystemTime") == 0)
+                out->sys_time_slot = (PVOID volatile *)&slot_thunk->u1.Function;
+        }
+    }
+    return out->time_slot != NULL && out->date_slot != NULL;
+}
+
+/* ScheduleNextUpdate calls GetLocalTime and computes the Windows FILETIME
+ * relative wait in 100ns ticks: (60 - wSecond) * 10,000,000 or
+ * (1000 - wMilliseconds) * 10,000. It does not immediately call GetSystemTime. */
+static BOOL looks_like_schedule_next_update(const BYTE *after_call, size_t remaining,
+                                            PVOID volatile *sys_time_slot) {
+    size_t window = remaining < 160 ? remaining : 160;
+    if (window < 16) return FALSE;
+    if (sys_time_slot) {
+        size_t check_len = window < 32 ? window : 32;
+        for (size_t i = 0; i + 6 <= check_len; ++i) {
+            if (after_call[i] == 0xff && after_call[i + 1] == 0x15) {
+                int32_t disp;
+                memcpy(&disp, after_call + i + 2, sizeof(disp));
+                uintptr_t target = (uintptr_t)((intptr_t)(after_call + i + 6) + (intptr_t)disp);
+                if (target == (uintptr_t)sys_time_slot) return FALSE;
+            }
+        }
+    }
+    BOOL has_10m = FALSE;
+    BOOL has_10k = FALSE;
+    BOOL has_60 = FALSE;
+    BOOL has_1000 = FALSE;
+    for (size_t i = 0; i + 4 <= window; ++i) {
+        uint32_t imm;
+        memcpy(&imm, after_call + i, sizeof(imm));
+        if (imm == 0x00989680u || imm == 0xFF676980u) has_10m = TRUE;      /* +/- 10,000,000 (1s in 100ns) */
+        else if (imm == 0x00002710u || imm == 0xFFFFD8F0u) has_10k = TRUE; /* +/- 10,000 (1ms in 100ns) */
+        else if (imm == 0x0000003Cu) has_60 = TRUE;                        /* 60 seconds */
+        else if (imm == 0x000003E8u) has_1000 = TRUE;                      /* 1000 milliseconds */
+    }
+    return has_10m && (has_10k || has_60 || has_1000);
+}
+
+static BOOL discover_call_sites(HMODULE module, DiscoveryResult *out) {
+    IMAGE_NT_HEADERS64 *nt = NULL;
+    DWORD image_size = 0;
+    if (!get_nt_headers(module, &nt, &image_size)) return FALSE;
+    BYTE *base = (BYTE *)module;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    WORD section_count = nt->FileHeader.NumberOfSections;
+
+    out->time_return_count = 0;
+    out->date_return_count = 0;
+    out->schedule_return_count = 0;
+
+    for (WORD s = 0; s < section_count; ++s, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        DWORD sec_va = sec->VirtualAddress;
+        DWORD sec_len = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (sec_va >= image_size || sec_len < 6) continue;
+        if (sec_len > image_size - sec_va) sec_len = image_size - sec_va;
+        if (sec_len < 6) continue;
+
+        const BYTE *code = base + sec_va;
+        for (DWORD off = 0; off <= sec_len - 6; ++off) {
+            if (code[off] != 0xff || code[off + 1] != 0x15) continue;
+            int32_t disp;
+            memcpy(&disp, code + off + 2, sizeof(disp));
+            const BYTE *next_ip = code + off + 6;
+            uintptr_t target = (uintptr_t)((intptr_t)next_ip + (intptr_t)disp);
+            if (target == (uintptr_t)out->time_slot) {
+                if (out->time_return_count >= MAX_CALL_SITES) return FALSE;
+                out->time_returns[out->time_return_count++] = (uintptr_t)next_ip;
+            } else if (target == (uintptr_t)out->date_slot) {
+                if (out->date_return_count >= MAX_CALL_SITES) return FALSE;
+                out->date_returns[out->date_return_count++] = (uintptr_t)next_ip;
+            } else if (out->local_slot && target == (uintptr_t)out->local_slot) {
+                size_t remaining = (size_t)(sec_len - (off + 6));
+                if (looks_like_schedule_next_update(next_ip, remaining, out->sys_time_slot)) {
+                    if (out->schedule_return_count >= MAX_CALL_SITES) return FALSE;
+                    out->schedule_returns[out->schedule_return_count++] = (uintptr_t)next_ip;
+                }
+            }
+        }
+    }
+    return out->time_return_count > 0 && out->date_return_count > 0;
+}
+
+static BOOL is_system_import(PVOID actual, const char *name) {
+    if (!actual) return FALSE;
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    HMODULE kernelbase = GetModuleHandleW(L"KernelBase.dll");
+    if (kernel32 && actual == (PVOID)GetProcAddress(kernel32, name)) return TRUE;
+    if (kernelbase && actual == (PVOID)GetProcAddress(kernelbase, name)) return TRUE;
+    return FALSE;
+}
 
 static BOOL replace_slot(PVOID volatile *slot, PVOID expected, PVOID value) {
     DWORD old_protection, ignored;
@@ -326,48 +441,72 @@ __declspec(dllexport) DWORD WINAPI InstallClockHook(void *parameter) {
         !wmemchr(options->local_zone_id, 0, 128) || !wmemchr(options->target_zone_id, 0, 128) ||
         !options->time_format[0] || !options->date_format[0] || options->top_is_china > 1 || options->reserved > 1)
         return STATUS_BAD_ARGUMENT;
-    DYNAMIC_TIME_ZONE_INFORMATION target_zone = {0};
+    DYNAMIC_TIME_ZONE_INFORMATION target_zone;
+    memset(&target_zone, 0, sizeof(target_zone));
     if (options->target_zone_id[0] && !find_timezone(options->target_zone_id, &target_zone)) return STATUS_INVALID_TIMEZONE;
-    DYNAMIC_TIME_ZONE_INFORMATION local_zone = {0};
+    DYNAMIC_TIME_ZONE_INFORMATION local_zone;
+    memset(&local_zone, 0, sizeof(local_zone));
     if (options->local_zone_id[0] && !find_timezone(options->local_zone_id, &local_zone)) return STATUS_INVALID_TIMEZONE;
+
     AcquireSRWLockExclusive(&g_lock);
     if (g_active) { ReleaseSRWLockExclusive(&g_lock); return STATUS_ALREADY_ACTIVE; }
+
+    HMODULE tray = NULL;
 #ifdef CLOCK_TEST
-    g_tray = (HMODULE)options->test_module;
+    tray = (HMODULE)options->test_module;
 #else
-    g_tray = GetModuleHandleW(L"SystemTray.dll");
+    tray = GetModuleHandleW(L"SystemTray.dll");
 #endif
-    if (!g_tray) { ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE; }
-    g_time_slot = NULL;
-    g_date_slot = NULL;
-    g_local_slot = NULL;
-    if (!find_imports(g_tray)) { ReleaseSRWLockExclusive(&g_lock); return STATUS_IMPORT_MISSING; }
-    if (options->reserved && !g_local_slot) { ReleaseSRWLockExclusive(&g_lock); return STATUS_IMPORT_MISSING; }
-#ifndef CLOCK_TEST
-    if (!validate_calls(TIME_CALLS, sizeof(TIME_CALLS)/sizeof(TIME_CALLS[0]), g_time_slot) ||
-        !validate_calls(DATE_CALLS, sizeof(DATE_CALLS)/sizeof(DATE_CALLS[0]), g_date_slot)) {
-        ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE;
-    }
-    if (options->reserved && !validate_calls(SCHEDULE_CALLS, sizeof(SCHEDULE_CALLS)/sizeof(SCHEDULE_CALLS[0]), g_local_slot)) {
-        ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE;
-    }
+    if (!tray) { ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE; }
+
+    DiscoveryResult discovered;
+    memset(&discovered, 0, sizeof(discovered));
+    if (!find_imports(tray, &discovered)) { ReleaseSRWLockExclusive(&g_lock); return STATUS_IMPORT_MISSING; }
+    if (options->reserved && !discovered.local_slot) { ReleaseSRWLockExclusive(&g_lock); return STATUS_IMPORT_MISSING; }
+
+#ifdef CLOCK_TEST
+    if (options->test_time_return || options->test_date_return) {
+        if (!options->test_time_return || !options->test_date_return) {
+            ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE;
+        }
+        discovered.time_returns[0] = options->test_time_return;
+        discovered.time_return_count = 1;
+        discovered.date_returns[0] = options->test_date_return;
+        discovered.date_return_count = 1;
+        if (options->reserved) {
+            if (!options->test_local_return) { ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE; }
+            discovered.schedule_returns[0] = options->test_local_return;
+            discovered.schedule_return_count = 1;
+        }
+    } else
 #endif
-    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-    g_original_time = (FormatTimeFn)GetProcAddress(kernel, "GetTimeFormatEx");
-    g_original_date = (FormatDateFn)GetProcAddress(kernel, "GetDateFormatEx");
-    g_original_local = (LocalTimeFn)GetProcAddress(kernel, "GetLocalTime");
-    if (!g_original_time || !g_original_date || *g_time_slot != (PVOID)g_original_time ||
-        *g_date_slot != (PVOID)g_original_date ||
-        (options->reserved && (!g_original_local || *g_local_slot != (PVOID)g_original_local))) {
+    {
+        if (!discover_call_sites(tray, &discovered)) {
+            ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE;
+        }
+        if (options->reserved && discovered.schedule_return_count == 0) {
+            ReleaseSRWLockExclusive(&g_lock); return STATUS_UNSUPPORTED_MODULE;
+        }
+    }
+
+    PVOID current_time = *discovered.time_slot;
+    PVOID current_date = *discovered.date_slot;
+    PVOID current_local = discovered.local_slot ? *discovered.local_slot : NULL;
+    if (!is_system_import(current_time, "GetTimeFormatEx") ||
+        !is_system_import(current_date, "GetDateFormatEx") ||
+        (options->reserved && !is_system_import(current_local, "GetLocalTime"))) {
         ReleaseSRWLockExclusive(&g_lock); return STATUS_CONFLICT;
     }
+
     HANDLE controller = OpenProcess(SYNCHRONIZE, FALSE, options->controller_pid);
     if (!controller) { ReleaseSRWLockExclusive(&g_lock); return STATUS_MONITOR_FAILED; }
-    // Prior callbacks use the previous immutable settings until they leave.
+
+    /* Prior callbacks may still be reading previous immutable globals until they return. */
     for (int n = 0; InterlockedCompareExchange(&g_inflight, 0, 0) && n < 200; ++n) Sleep(10);
     if (InterlockedCompareExchange(&g_inflight, 0, 0)) {
         CloseHandle(controller); ReleaseSRWLockExclusive(&g_lock); return STATUS_CONFLICT;
     }
+
     MonitorData *monitor_data = (MonitorData *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(MonitorData));
     if (!monitor_data) { CloseHandle(controller); ReleaseSRWLockExclusive(&g_lock); return STATUS_MONITOR_FAILED; }
     monitor_data->process = controller;
@@ -376,6 +515,20 @@ __declspec(dllexport) DWORD WINAPI InstallClockHook(void *parameter) {
         CloseHandle(controller); HeapFree(GetProcessHeap(), 0, monitor_data);
         ReleaseSRWLockExclusive(&g_lock); return STATUS_MONITOR_FAILED;
     }
+
+    g_tray = tray;
+    g_time_slot = discovered.time_slot;
+    g_date_slot = discovered.date_slot;
+    g_local_slot = discovered.local_slot;
+    g_original_time = (FormatTimeFn)current_time;
+    g_original_date = (FormatDateFn)current_date;
+    g_original_local = (LocalTimeFn)current_local;
+    memcpy(g_time_returns, discovered.time_returns, sizeof(g_time_returns));
+    g_time_return_count = discovered.time_return_count;
+    memcpy(g_date_returns, discovered.date_returns, sizeof(g_date_returns));
+    g_date_return_count = discovered.date_return_count;
+    memcpy(g_schedule_returns, discovered.schedule_returns, sizeof(g_schedule_returns));
+    g_schedule_return_count = discovered.schedule_return_count;
     monitor_data->generation = ++g_generation;
     g_stop_event = monitor_data->stop_event;
     g_options = *options;
@@ -384,6 +537,7 @@ __declspec(dllexport) DWORD WINAPI InstallClockHook(void *parameter) {
     g_use_system_zone = !options->local_zone_id[0];
     g_target_uses_system_zone = !options->target_zone_id[0];
     InterlockedExchange(&g_active, 1);
+
     if (!replace_slot(g_time_slot, (PVOID)g_original_time, (PVOID)hooked_time)) {
         InterlockedExchange(&g_active, 0); g_stop_event = NULL; CloseHandle(controller);
         CloseHandle(monitor_data->stop_event); HeapFree(GetProcessHeap(), 0, monitor_data);
@@ -432,6 +586,25 @@ __declspec(dllexport) DWORD WINAPI TestTimezoneConversion(void *parameter) {
     DYNAMIC_TIME_ZONE_INFORMATION zone;
     if (!args || !wmemchr(args->zone_id, 0, 128) || !find_timezone(args->zone_id, &zone)) return 1;
     return SystemTimeToTzSpecificLocalTimeEx(&zone, &args->utc, &args->local) ? 0 : 2;
+}
+
+typedef struct TestDiscoveryArgs {
+    uintptr_t module_base;
+    DWORD time_count;
+    DWORD date_count;
+    DWORD schedule_count;
+} TestDiscoveryArgs;
+__declspec(dllexport) DWORD WINAPI TestDiscoverModule(void *parameter) {
+    TestDiscoveryArgs *args = (TestDiscoveryArgs *)parameter;
+    if (!args || !args->module_base) return STATUS_BAD_ARGUMENT;
+    DiscoveryResult discovered;
+    memset(&discovered, 0, sizeof(discovered));
+    if (!find_imports((HMODULE)args->module_base, &discovered)) return STATUS_IMPORT_MISSING;
+    if (!discover_call_sites((HMODULE)args->module_base, &discovered)) return STATUS_UNSUPPORTED_MODULE;
+    args->time_count = (DWORD)discovered.time_return_count;
+    args->date_count = (DWORD)discovered.date_return_count;
+    args->schedule_count = (DWORD)discovered.schedule_return_count;
+    return STATUS_OK;
 }
 #endif
 

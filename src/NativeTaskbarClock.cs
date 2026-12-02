@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -6,8 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Collections.Generic;
-using System.Web.Script.Serialization;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -21,6 +21,8 @@ namespace NativeTaskbarClock
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint type, uint protect);
@@ -33,6 +35,13 @@ namespace NativeTaskbarClock
         [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Ansi)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
         [DllImport("kernel32.dll", SetLastError=true)] public static extern bool FreeLibrary(IntPtr module);
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string name);
+
+        public static void EnableDpiAwareness()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; }
+            catch (EntryPointNotFoundException) { }
+            SetProcessDPIAware();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
@@ -52,25 +61,142 @@ namespace NativeTaskbarClock
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string TargetZoneId;
     }
 
+    // Dormant unless native SystemTray.dll discovery fails on a future Windows rewrite.
+    internal sealed class OverlayFallback : IDisposable
+    {
+        private readonly Control dispatcher;
+        private readonly Dictionary<IntPtr, TaskbarOverlay> overlays = new Dictionary<IntPtr, TaskbarOverlay>();
+        private readonly System.Windows.Forms.Timer timer;
+        private ClockSettings settings;
+        private List<ClockAnchor> anchors = new List<ClockAnchor>();
+        private DateTime lastProbe = DateTime.MinValue, nextProbe = DateTime.MinValue;
+        private int probeRunning, ticks;
+        private bool active, disposed;
+
+        internal OverlayFallback(Control uiDispatcher)
+        {
+            dispatcher = uiDispatcher;
+            timer = new System.Windows.Forms.Timer();
+            timer.Interval = 1000;
+            timer.Tick += delegate { Tick(); };
+        }
+
+        internal bool Active { get { return active; } }
+
+        internal void Start(ClockSettings current)
+        {
+            settings = current.Copy();
+            active = true;
+            nextProbe = DateTime.MinValue;
+            timer.Start();
+            StartProbe();
+            Render();
+        }
+
+        internal void UpdateSettings(ClockSettings current)
+        {
+            settings = current.Copy();
+            if (active) Render();
+        }
+
+        internal void Stop()
+        {
+            active = false;
+            timer.Stop();
+            anchors = new List<ClockAnchor>();
+            foreach (TaskbarOverlay overlay in overlays.Values) overlay.Dispose();
+            overlays.Clear();
+        }
+
+        private void StartProbe()
+        {
+            if (disposed || !active || Interlocked.CompareExchange(ref probeRunning, 1, 0) != 0) return;
+            nextProbe = DateTime.UtcNow.AddSeconds(3);
+            Thread thread = new Thread(delegate() {
+                List<ClockAnchor> found;
+                try { found = TaskbarLocator.Find(); }
+                catch (Exception) { found = new List<ClockAnchor>(); }
+                try {
+                    if (!disposed && !dispatcher.IsDisposed) dispatcher.BeginInvoke((MethodInvoker)delegate {
+                        if (disposed || !active) return;
+                        anchors = found;
+                        lastProbe = DateTime.UtcNow;
+                        Render();
+                    });
+                } catch (InvalidOperationException) { }
+                finally { Interlocked.Exchange(ref probeRunning, 0); }
+            });
+            thread.IsBackground = true;
+            thread.SetApartmentState(ApartmentState.MTA);
+            thread.Name = "Taskbar clock fallback discovery";
+            thread.Start();
+        }
+
+        private void Tick()
+        {
+            if (!active || disposed) return;
+            if (++ticks % 60 == 0) TimeZoneInfo.ClearCachedData();
+            if (DateTime.UtcNow >= nextProbe) StartProbe();
+            Render();
+        }
+
+        private void Render()
+        {
+            if (!active || disposed || settings == null) return;
+            string[] lines;
+            try { lines = ClockFormatter.Preview(settings, DateTime.UtcNow); }
+            catch (Exception) { HideAll(); return; }
+            bool fresh = (DateTime.UtcNow - lastProbe).TotalSeconds < 10;
+            HashSet<IntPtr> current = new HashSet<IntPtr>();
+            if (fresh) foreach (ClockAnchor anchor in anchors) {
+                current.Add(anchor.Taskbar);
+                TaskbarOverlay overlay;
+                if (!overlays.TryGetValue(anchor.Taskbar, out overlay)) {
+                    overlay = new TaskbarOverlay();
+                    overlays.Add(anchor.Taskbar, overlay);
+                }
+                overlay.UpdateClock(anchor, lines);
+            }
+            List<IntPtr> removed = new List<IntPtr>();
+            foreach (KeyValuePair<IntPtr, TaskbarOverlay> pair in overlays) {
+                if (!current.Contains(pair.Key)) { pair.Value.Dispose(); removed.Add(pair.Key); }
+            }
+            foreach (IntPtr key in removed) overlays.Remove(key);
+        }
+
+        private void HideAll()
+        {
+            foreach (TaskbarOverlay overlay in overlays.Values) if (overlay.Visible) overlay.Hide();
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            Stop();
+            timer.Dispose();
+        }
+    }
+
     internal sealed class Controller : ApplicationContext
     {
-        private const string SupportedSystemTraySha256 = "C5F5260A2A56C4D7B0EE25978AA06C387B5DDFFC57C5FE412BE429D1289913CE";
         private readonly string directory = AppDomain.CurrentDomain.BaseDirectory;
         private readonly NotifyIcon tray;
-        private readonly Timer timer;
-        private readonly System.Threading.EventWaitHandle stopEvent;
-        private readonly System.Threading.EventWaitHandle showEvent;
+        private readonly System.Windows.Forms.Timer timer;
+        private readonly EventWaitHandle stopEvent;
+        private readonly EventWaitHandle showEvent;
         private readonly bool diagnostic;
-        private Timer diagnosticTimer;
+        private System.Windows.Forms.Timer diagnosticTimer;
         private readonly Control dispatcher;
         private readonly SettingsPipe.Server settingsServer;
+        private readonly OverlayFallback fallback;
         private Process settingsProcess;
         private uint activePid;
         private bool automaticRetry = true;
+        private bool fallbackNotified;
         private readonly StartupRetry retry = new StartupRetry();
 
         public Controller(bool isDiagnostic, bool forceSettings, bool background,
-                          System.Threading.EventWaitHandle stopSignal, System.Threading.EventWaitHandle showSignal)
+                          EventWaitHandle stopSignal, EventWaitHandle showSignal)
         {
             diagnostic = isDiagnostic;
             stopEvent = stopSignal;
@@ -89,14 +215,16 @@ namespace NativeTaskbarClock
             tray.Visible = true;
             dispatcher = new Control();
             IntPtr dispatcherHandle = dispatcher.Handle;
+            fallback = new OverlayFallback(dispatcher);
             settingsServer = new SettingsPipe.Server(dispatcher, SaveFromPanel);
-            timer = new Timer();
+            timer = new System.Windows.Forms.Timer();
             timer.Interval = 2000;
             timer.Tick += delegate { CheckExplorer(); };
             timer.Start();
             StartOrRetry(true);
             if (diagnostic) {
-                diagnosticTimer = new Timer(); diagnosticTimer.Interval = 75000;
+                diagnosticTimer = new System.Windows.Forms.Timer();
+                diagnosticTimer.Interval = 75000;
                 diagnosticTimer.Tick += delegate { diagnosticTimer.Stop(); ExitThread(); };
                 diagnosticTimer.Start();
             }
@@ -214,7 +342,7 @@ namespace NativeTaskbarClock
         {
             ProcessModule remote = FindModule(pid, HookName);
             if (remote == null)
-                throw new InvalidOperationException("无法将内置时钟模块加载到任务栏。请退出程序后重新打开；若仍有问题，请查看程序缓存位置。 ");
+                throw new InvalidOperationException("无法将内置时钟模块加载到任务栏。请退出程序后重新打开；若杀毒软件拦截了模块，请放行后重试。");
             if (!IsSameHook(remote.FileName))
                 throw new InvalidOperationException("任务栏中已有不同版本的时钟模块。请退出时钟并重启 Windows 资源管理器后重试。");
             IntPtr local = Native.LoadLibraryW(HookPath);
@@ -246,12 +374,6 @@ namespace NativeTaskbarClock
             uint pid = TaskbarPid();
             ProcessModule systemTray = FindModule(pid, "SystemTray.dll");
             if (systemTray == null) throw new TaskbarNotReadyException("任务栏组件尚未加载，将自动重试。");
-            using (SHA256 sha = SHA256.Create())
-            using (FileStream stream = File.OpenRead(systemTray.FileName)) {
-                string hash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
-                if (!string.Equals(hash, SupportedSystemTraySha256, StringComparison.Ordinal))
-                    throw new InvalidOperationException("当前 Windows 任务栏版本未经验证。程序没有修改任务栏。\n当前组件 SHA-256：" + hash);
-            }
             IntPtr process = Native.OpenProcess(Native.Access, false, pid);
             if (process == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "无法访问任务栏进程");
             try {
@@ -264,8 +386,14 @@ namespace NativeTaskbarClock
                 }
                 IntPtr function = HookExportInRemote(pid, "InstallClockHook");
                 uint status = RemoteCall(process, function, StructBytes(options));
-                if (status != 0) throw new InvalidOperationException("无法启用原生时钟修改，状态码：" + status + "。任务栏不会使用新的显示。\n状态 2/4 表示版本不匹配，状态 3/5 可能表示已有冲突的时钟修改。");
+                if (status == 2 || status == 4)
+                    throw new UnsupportedNativeClockException("当前 Windows 任务栏结构与原生时钟挂钩不兼容（状态码：" + status + "）。");
+                if (status != 0)
+                    throw new InvalidOperationException("无法启用原生时钟修改，状态码：" + status + "。任务栏不会使用新的显示。\n状态 3/5 通常表示已有其他时钟工具或旧版模块冲突。");
+                fallback.Stop();
+                fallbackNotified = false;
                 activePid = pid;
+                tray.Text = "双时区时钟（原生模式）";
                 TriggerClockRefresh();
             } finally { Native.CloseHandle(process); }
         }
@@ -297,16 +425,35 @@ namespace NativeTaskbarClock
             } catch { /* The clock will refresh at its next normal tick. */ }
         }
 
+        private void ActivateFallback(ClockSettings settings, bool notify)
+        {
+            fallback.Start(settings);
+            tray.Text = "双时区时钟（兼容覆盖模式）";
+            if (notify && !diagnostic && !fallbackNotified) {
+                fallbackNotified = true;
+                tray.ShowBalloonTip(5000, "已切换为兼容覆盖模式", "当前系统任务栏暂不支持原生模式，已自动使用覆盖显示；可在托盘菜单点击“重新应用时钟”重试原生模式。", ToolTipIcon.Info);
+            }
+        }
+
         private void ApplyFromMenu()
         {
-            try { StopHook(); StartOrRetry(true); }
+            try { StopHook(); fallback.Stop(); StartOrRetry(true); }
             catch (Exception ex) { automaticRetry = false; ShowError(ex); }
         }
 
         private void StartOrRetry(bool notifyWaiting)
         {
+            ClockSettings current;
+            try { current = ClockSettings.Load(ConfigPath); }
+            catch (Exception ex) { automaticRetry = false; ShowError(ex); return; }
             Exception failure;
-            RetryOutcome outcome = retry.Attempt(Apply, out failure);
+            RetryOutcome outcome = retry.Attempt(delegate { Apply(current); }, out failure);
+            if (outcome == RetryOutcome.Failed && failure is UnsupportedNativeClockException) {
+                automaticRetry = false;
+                ActivateFallback(current, true);
+                if (diagnostic) File.WriteAllText(Path.Combine(directory, "diagnostic-result.txt"), "fallback: " + failure.Message, Encoding.UTF8);
+                return;
+            }
             automaticRetry = outcome != RetryOutcome.Failed;
             if (outcome == RetryOutcome.Failed) { ShowError(failure); return; }
             if (outcome == RetryOutcome.Waiting) {
@@ -315,7 +462,7 @@ namespace NativeTaskbarClock
                 return;
             }
             if (diagnostic) File.WriteAllText(Path.Combine(directory, "diagnostic-result.txt"), "enabled", Encoding.UTF8);
-            else tray.ShowBalloonTip(4000, "双时区时钟已启用", "任务栏可能在下一分钟刷新。右键本图标可设置或退出。", ToolTipIcon.Info);
+            else if (notifyWaiting) tray.ShowBalloonTip(4000, "双时区时钟已启用（原生模式）", "右键通知区域图标可设置格式或退出恢复原时钟。", ToolTipIcon.Info);
         }
 
         private void ShowSettings()
@@ -340,19 +487,31 @@ namespace NativeTaskbarClock
             candidate.Validate();
             ClockSettings previous = ClockSettings.Load(ConfigPath);
             bool wasActive = activePid != 0;
+            bool wasFallback = fallback.Active;
             bool wasPending = retry.Pending;
             bool existed = File.Exists(ConfigPath);
             bool configWritten = false;
             StopHook();
-            RetryOutcome outcome;
+            fallback.Stop();
+            RetryOutcome outcome = RetryOutcome.Applied;
+            bool usedFallback = false;
             try {
                 Exception failure;
                 outcome = retry.Attempt(delegate { Apply(candidate); }, out failure);
-                if (outcome == RetryOutcome.Failed) throw failure;
+                if (outcome == RetryOutcome.Failed) {
+                    if (failure is UnsupportedNativeClockException) {
+                        ActivateFallback(candidate, false);
+                        usedFallback = true;
+                        automaticRetry = false;
+                    } else {
+                        throw failure;
+                    }
+                } else {
+                    automaticRetry = true;
+                }
                 candidate.Save(ConfigPath);
                 configWritten = true;
                 Autostart.SetEnabled(Application.ExecutablePath, candidate.StartOnLogin);
-                automaticRetry = true;
             } catch (Exception ex) {
                 string rollbackMessage = "";
                 try {
@@ -363,20 +522,29 @@ namespace NativeTaskbarClock
                 } catch (Exception rollback) { rollbackMessage += "\n恢复之前的配置文件时也遇到问题：" + rollback.Message; }
                 try {
                     StopHook();
+                    fallback.Stop();
                     retry.Cancel();
                     if (wasActive || wasPending) {
                         Exception failure;
                         RetryOutcome restored = retry.Attempt(delegate { Apply(previous); }, out failure);
-                        automaticRetry = restored != RetryOutcome.Failed;
-                        if (restored == RetryOutcome.Failed) throw failure;
+                        if (restored == RetryOutcome.Failed && failure is UnsupportedNativeClockException) {
+                            ActivateFallback(previous, false);
+                            automaticRetry = false;
+                        } else {
+                            automaticRetry = restored != RetryOutcome.Failed;
+                            if (restored == RetryOutcome.Failed) throw failure;
+                        }
+                    } else if (wasFallback) {
+                        ActivateFallback(previous, false);
                     }
                 }
                 catch (Exception rollback) { rollbackMessage += "\n恢复之前设置时也遇到问题：" + rollback.Message; }
                 throw new InvalidOperationException("设置未保存：" + ex.Message + rollbackMessage, ex);
             }
-            tray.ShowBalloonTip(4000, "设置已保存", outcome == RetryOutcome.Waiting
-                ? "任务栏尚未准备好，程序会自动重试。"
-                : "任务栏可能在下一分钟显示新格式。", ToolTipIcon.Info);
+            string notice = usedFallback
+                ? "当前使用兼容覆盖模式，显示会立即更新。"
+                : (outcome == RetryOutcome.Waiting ? "任务栏尚未准备好，程序会自动重试。" : "任务栏已应用新格式（若未立即变化，会在下一次时钟跳动时更新）。");
+            tray.ShowBalloonTip(4000, "设置已保存", notice, ToolTipIcon.Info);
         }
 
         private void EditSettings()
@@ -387,7 +555,9 @@ namespace NativeTaskbarClock
 
         private void ShowHelp()
         {
-            MessageBox.Show("双击托盘图标，或右键选择“设置格式”，可以修改时区顺序和两行内容。\n\n任务栏通常会在下一分钟刷新；退出时请选择“退出并恢复原时钟”。", "美中双时区时钟", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            string mode = fallback.Active ? "兼容覆盖模式" : (activePid != 0 ? "原生任务栏模式" : "等待任务栏就绪");
+            MessageBox.Show("当前运行模式：" + mode + "\n\n双击托盘图标或右键选择“设置格式”，可以修改时区顺序和两行内容。\n\n原生模式下程序会自动适配 Windows 11 的任务栏时钟组件；退出时请选择“退出并恢复原时钟”。",
+                "双时区时钟", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void ShowError(Exception ex)
@@ -396,7 +566,7 @@ namespace NativeTaskbarClock
                 File.WriteAllText(Path.Combine(directory, "diagnostic-result.txt"), "error: " + ex, Encoding.UTF8);
                 return;
             }
-            MessageBox.Show(ex.Message, "美中双时区时钟", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(ex.Message, "双时区时钟", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void CheckExplorer()
@@ -436,6 +606,7 @@ namespace NativeTaskbarClock
         protected override void ExitThreadCore()
         {
             timer.Stop();
+            fallback.Dispose();
             try { StopHook(); } catch (Exception ex) { ShowError(ex); }
             try { if (settingsProcess != null && !settingsProcess.HasExited) settingsProcess.CloseMainWindow(); } catch { }
             if (settingsProcess != null) settingsProcess.Dispose();
@@ -464,19 +635,20 @@ namespace NativeTaskbarClock
                 return;
             }
             if (args.Length == 1 && args[0] == "--stop") {
-                try { using (var signal = System.Threading.EventWaitHandle.OpenExisting(StopEventName)) signal.Set(); }
-                catch (System.Threading.WaitHandleCannotBeOpenedException) { }
+                try { using (var signal = EventWaitHandle.OpenExisting(StopEventName)) signal.Set(); }
+                catch (WaitHandleCannotBeOpenedException) { }
                 return;
             }
+            Native.EnableDpiAwareness();
             bool created;
-            using (var mutex = new System.Threading.Mutex(true, @"Local\DualZoneNativeTaskbarClock", out created)) {
+            using (var mutex = new Mutex(true, @"Local\DualZoneNativeTaskbarClock", out created)) {
                 if (!created) {
-                    try { using (var signal = System.Threading.EventWaitHandle.OpenExisting(ShowEventName)) signal.Set(); }
-                    catch (System.Threading.WaitHandleCannotBeOpenedException) { MessageBox.Show("旧版时钟正在运行。请先在通知区域右键旧图标，选择“退出并恢复原时钟”，再启动新版。", "双时区时钟"); }
+                    try { using (var signal = EventWaitHandle.OpenExisting(ShowEventName)) signal.Set(); }
+                    catch (WaitHandleCannotBeOpenedException) { MessageBox.Show("旧版时钟正在运行。请先在通知区域右键旧图标，选择“退出并恢复原时钟”，再启动新版。", "双时区时钟"); }
                     return;
                 }
-                using (var stopSignal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, StopEventName)) {
-                    using (var showSignal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ShowEventName)) {
+                using (var stopSignal = new EventWaitHandle(false, EventResetMode.AutoReset, StopEventName)) {
+                    using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName)) {
                         try { ClockStorage.Initialize(); }
                         catch (Exception ex) { MessageBox.Show(ex.Message, "双时区时钟", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                         Application.EnableVisualStyles();

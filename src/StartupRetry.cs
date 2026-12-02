@@ -7,6 +7,11 @@ namespace NativeTaskbarClock
         public TaskbarNotReadyException(string message) : base(message) { }
     }
 
+    internal sealed class UnsupportedNativeClockException : Exception
+    {
+        public UnsupportedNativeClockException(string message) : base(message) { }
+    }
+
     internal enum RetryOutcome { Applied, Waiting, Failed }
 
     internal sealed class StartupRetry

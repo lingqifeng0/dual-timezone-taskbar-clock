@@ -2,8 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
@@ -12,7 +12,7 @@ namespace NativeTaskbarClock
 {
     internal static class ClockStorage
     {
-        internal const string ModuleName = "ClockNativeV7.dll";
+        internal const string ModuleName = "ClockNativeV8.dll";
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
         private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder output, uint size, uint flags);
         internal static string Root {
@@ -44,7 +44,7 @@ namespace NativeTaskbarClock
                     if (fields == null || !fields.ContainsKey("top_template") || !fields.ContainsKey("bottom_template")) continue;
                     ClockSettings old = ClockSettings.Load(oldPath);
                     old.Validate();
-                    // Show the redesigned panel on the first launch, without modifying the old file.
+                    // Show the settings panel on the first launch, without modifying the old file.
                     old.FirstRun = true;
                     if (!File.Exists(destination)) old.Save(destination);
                     return;

@@ -21,9 +21,10 @@ internal static class StartupRetryTest
         Check(retry.Attempt(delayed, out failure) == RetryOutcome.Waiting && retry.Pending && failure == null, "second wait");
         Check(retry.Attempt(delayed, out failure) == RetryOutcome.Applied && !retry.Pending && failure == null, "eventual success");
         Check(retry.Attempt(delegate { throw new InvalidOperationException("unsupported"); }, out failure) == RetryOutcome.Failed && !retry.Pending && failure.Message == "unsupported", "permanent failure");
+        Check(retry.Attempt(delegate { throw new UnsupportedNativeClockException("rewrite"); }, out failure) == RetryOutcome.Failed && !retry.Pending && failure is UnsupportedNativeClockException, "unsupported native exception propagates");
         Check(retry.Attempt(delegate { throw new TaskbarNotReadyException("later"); }, out failure) == RetryOutcome.Waiting, "retry again");
         retry.Cancel();
         Check(!retry.Pending, "cancel");
-        Console.WriteLine("startup retry tests passed");
+        Console.WriteLine("PASS: startup retry tests");
     }
 }

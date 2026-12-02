@@ -1,5 +1,8 @@
 /* Isolated test host: does not touch Explorer or the taskbar. */
 #define WIN32_LEAN_AND_MEAN
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -15,6 +18,12 @@ typedef struct ClockOptions {
 } ClockOptions;
 typedef DWORD (WINAPI *HookFn)(void *);
 typedef struct TestTimezoneArgs { WCHAR zone_id[128]; SYSTEMTIME utc, local; } TestTimezoneArgs;
+typedef struct TestDiscoveryArgs {
+    uintptr_t module_base;
+    DWORD time_count;
+    DWORD date_count;
+    DWORD schedule_count;
+} TestDiscoveryArgs;
 
 __declspec(noinline) int test_clock_time(WCHAR *buffer, int capacity) {
     volatile int n = GetTimeFormatEx(NULL, 0, NULL, L"HH':'mm", buffer, capacity);
@@ -22,6 +31,10 @@ __declspec(noinline) int test_clock_time(WCHAR *buffer, int capacity) {
 }
 __declspec(noinline) int test_clock_date(WCHAR *buffer, int capacity) {
     volatile int n = GetDateFormatEx(NULL, 0, NULL, L"yyyy'/'MM'/'dd", buffer, capacity, NULL);
+    return n;
+}
+__declspec(noinline) int test_clock_long_date(WCHAR *buffer, int capacity) {
+    volatile int n = GetDateFormatEx(NULL, DATE_LONGDATE, NULL, NULL, buffer, capacity, NULL);
     return n;
 }
 __declspec(noinline) int test_unrelated_time(WCHAR *buffer, int capacity) {
@@ -35,6 +48,21 @@ __declspec(noinline) void test_clock_schedule(SYSTEMTIME *value) {
 __declspec(noinline) void test_other_local(SYSTEMTIME *value) {
     GetLocalTime(value);
     volatile WORD keep_call = value->wSecond; (void)keep_call;
+}
+__declspec(noinline) void test_pair_local_and_system(SYSTEMTIME *local_out, SYSTEMTIME *sys_out) {
+    GetLocalTime(local_out);
+    GetSystemTime(sys_out);
+}
+__declspec(noinline) LONGLONG test_dynamic_schedule_next_update(BOOL show_seconds, SYSTEMTIME *out_time) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    *out_time = st;
+    if (show_seconds) {
+        DWORD ms = st.wMilliseconds > 999 ? 999 : st.wMilliseconds;
+        return (LONGLONG)(1000u - ms) * 10000LL;
+    }
+    DWORD sec = st.wSecond;
+    return (LONGLONG)(60u - sec) * 10000000LL;
 }
 
 static void *find_import(HMODULE module, const char *name) {
@@ -57,7 +85,7 @@ static void *find_import(HMODULE module, const char *name) {
 
 static uintptr_t find_return(void *function, void *slot) {
     BYTE *code = (BYTE *)function;
-    for (int i = 0; i < 120; ++i) {
+    for (int i = 0; i < 160; ++i) {
         if (code[i] != 0xff || code[i + 1] != 0x15) continue;
         int32_t displacement;
         memcpy(&displacement, code + i + 2, sizeof(displacement));
@@ -73,6 +101,7 @@ int main(void) {
     HookFn install = (HookFn)GetProcAddress(hook, "InstallClockHook");
     HookFn uninstall = (HookFn)GetProcAddress(hook, "UninstallClockHook");
     HookFn convert = (HookFn)GetProcAddress(hook, "TestTimezoneConversion");
+    HookFn discover = (HookFn)GetProcAddress(hook, "TestDiscoverModule");
     TestTimezoneArgs tz = {0};
     wcscpy(tz.zone_id, L"Eastern Standard Time");
     tz.utc.wYear = 2026; tz.utc.wMonth = 3; tz.utc.wDay = 8; tz.utc.wHour = 6; tz.utc.wMinute = 59;
@@ -98,11 +127,11 @@ int main(void) {
     o.test_time_return = find_return(test_clock_time, find_import(self, "GetTimeFormatEx"));
     o.test_date_return = find_return(test_clock_date, find_import(self, "GetDateFormatEx"));
     o.test_local_return = find_return(test_clock_schedule, find_import(self, "GetLocalTime"));
-    if (!install || !uninstall || !o.test_time_return || !o.test_date_return) {
+    if (!install || !uninstall || !discover || !o.test_time_return || !o.test_date_return) {
         printf("FAIL: missing exports or test call sites\n"); return 1;
     }
-    WCHAR baseline[128], untouched[128], display_time[128], display_date[128], small[2] = { L'!', 0 };
-    if (!test_clock_time(baseline, 128)) { printf("FAIL: baseline\n"); return 1; }
+    WCHAR baseline[128], long_baseline[128], untouched[128], display_time[128], display_date[128], small[2] = { L'!', 0 };
+    if (!test_clock_time(baseline, 128) || !test_clock_long_date(long_baseline, 128)) { printf("FAIL: baseline\n"); return 1; }
     DWORD status = install(&o);
     if (status) { printf("FAIL: install status %lu\n", status); return 1; }
     int need_time = test_clock_time(NULL, 0);
@@ -191,7 +220,12 @@ int main(void) {
     if (!test_clock_date(display_date, 128) || !wcscmp(previous_line, display_date)) {
         printf("FAIL: displayed seconds did not advance\n"); return 1;
     }
-    if (uninstall(NULL) || *(void **)find_import(self, "GetLocalTime") != (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetLocalTime")) {
+    void *orig_local = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetLocalTime");
+    void *orig_local_kb = (void *)GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "GetLocalTime");
+    void *restored_local = NULL;
+    if (uninstall(NULL)) { printf("FAIL: uninstall seconds scheduler\n"); return 1; }
+    restored_local = *(void **)find_import(self, "GetLocalTime");
+    if (restored_local != orig_local && restored_local != orig_local_kb) {
         printf("FAIL: seconds scheduler was not restored\n"); return 1;
     }
     wcscpy(o.bottom_template, L"%second%%time%");
@@ -202,6 +236,63 @@ int main(void) {
     if ((wcscmp(display_date, before_text) && wcscmp(display_date, after_text)) || uninstall(NULL)) {
         printf("FAIL: reordered seconds rendering or restoration\n"); return 1;
     }
-    printf("PASS: DST, target zones, seconds, scheduler isolation, templates, buffers and restoration\n");
+
+    /* Dynamic discovery test: clear explicit test return addresses so production PE scanner runs. */
+    o.test_time_return = 0;
+    o.test_date_return = 0;
+    o.test_local_return = 0;
+    o.reserved = 1;
+    o.top_is_china = 0;
+    wcscpy(o.local_zone_id, L"");
+    wcscpy(o.target_zone_id, L"China Standard Time");
+    wcscpy(o.top_template, L"%label% %time%");
+    wcscpy(o.bottom_template, L"%label% %time%");
+    if (install(&o) != 0) {
+        printf("FAIL: dynamic discovery install failed\n"); return 1;
+    }
+    if (!test_clock_time(display_time, 128) || wcsncmp(display_time, L"USA ", 4) ||
+        !test_clock_date(display_date, 128) || wcsncmp(display_date, L"CHINA ", 6)) {
+        printf("FAIL: dynamic discovery formatting failed\n"); return 1;
+    }
+    if (!test_clock_long_date(untouched, 128) || wcscmp(untouched, long_baseline)) {
+        printf("FAIL: DATE_LONGDATE tooltip formatting was altered\n"); return 1;
+    }
+    SYSTEMTIME dyn_sched, pair_local, pair_sys;
+    LONGLONG delay = test_dynamic_schedule_next_update(FALSE, &dyn_sched);
+    if (dyn_sched.wSecond != 59 || delay != 10000000LL) {
+        printf("FAIL: dynamic scheduler hook did not match ScheduleNextUpdate (sec=%u delay=%lld)\n",
+               dyn_sched.wSecond, delay); return 1;
+    }
+    GetLocalTime(&before); test_pair_local_and_system(&pair_local, &pair_sys); GetLocalTime(&after);
+    if (pair_local.wSecond != before.wSecond && pair_local.wSecond != after.wSecond) {
+        printf("FAIL: dynamic scheduler falsely modified GetLocalTime+GetSystemTime caller\n"); return 1;
+    }
+    GetLocalTime(&before); test_other_local(&unrelated); GetLocalTime(&after);
+    if (unrelated.wSecond != before.wSecond && unrelated.wSecond != after.wSecond) {
+        printf("FAIL: dynamic scheduler falsely modified unrelated GetLocalTime caller\n"); return 1;
+    }
+    if (uninstall(NULL)) {
+        printf("FAIL: dynamic discovery uninstall failed\n"); return 1;
+    }
+
+    /* If SystemTray.dll is present on this Windows 11 machine, verify read-only PE discovery against it. */
+    HMODULE real_tray = LoadLibraryExW(
+        L"C:\\Windows\\SystemApps\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\SystemTray.dll",
+        NULL, DONT_RESOLVE_DLL_REFERENCES);
+    if (real_tray) {
+        TestDiscoveryArgs disc = {0};
+        disc.module_base = (uintptr_t)real_tray;
+        DWORD dstatus = discover(&disc);
+        FreeLibrary(real_tray);
+        if (dstatus != 0 || disc.time_count == 0 || disc.date_count == 0 || disc.schedule_count == 0) {
+            printf("FAIL: real SystemTray.dll discovery failed (status=%lu time=%lu date=%lu sched=%lu)\n",
+                   dstatus, disc.time_count, disc.date_count, disc.schedule_count);
+            return 1;
+        }
+        printf("PASS: real SystemTray.dll dynamic discovery (time=%lu date=%lu schedule=%lu)\n",
+               disc.time_count, disc.date_count, disc.schedule_count);
+    }
+
+    printf("PASS: DST, target zones, seconds, scheduler isolation, dynamic discovery, templates, buffers and restoration\n");
     return 0;
 }

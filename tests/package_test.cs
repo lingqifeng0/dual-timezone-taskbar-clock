@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 
 internal static class PackageTest
 {
@@ -13,6 +15,40 @@ internal static class PackageTest
     private static extern IntPtr GetProcAddress(IntPtr module, string name);
     [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr module);
     private static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+
+    private static List<string> ReadImportedDlls(byte[] pe)
+    {
+        int lf = BitConverter.ToInt32(pe, 0x3c);
+        int nsec = BitConverter.ToUInt16(pe, lf + 6);
+        int opt = BitConverter.ToUInt16(pe, lf + 20);
+        int impRva = BitConverter.ToInt32(pe, lf + 24 + 120);
+        int secOff = lf + 24 + opt;
+        Func<uint, int> rvaToOff = delegate(uint rva) {
+            for (int i = 0; i < nsec; ++i) {
+                int o = secOff + i * 40;
+                uint vs = BitConverter.ToUInt32(pe, o + 8);
+                uint va = BitConverter.ToUInt32(pe, o + 12);
+                uint rs = BitConverter.ToUInt32(pe, o + 16);
+                uint ro = BitConverter.ToUInt32(pe, o + 20);
+                uint span = vs > rs ? vs : rs;
+                if (rva >= va && rva < va + span) return (int)(ro + (rva - va));
+            }
+            return -1;
+        };
+        List<string> dlls = new List<string>();
+        int off = rvaToOff((uint)impRva);
+        Check(off >= 0, "valid import table offset");
+        while (true) {
+            uint nameRva = BitConverter.ToUInt32(pe, off + 12);
+            if (nameRva == 0) break;
+            int no = rvaToOff(nameRva);
+            int end = no;
+            while (pe[end] != 0) end++;
+            dlls.Add(Encoding.ASCII.GetString(pe, no, end - no));
+            off += 20;
+        }
+        return dlls;
+    }
 
     public static void Main(string[] args)
     {
@@ -27,11 +63,17 @@ internal static class PackageTest
             Check(Directory.GetFiles(scratch).Length == 1, "only one executable in copied folder");
             Assembly app = Assembly.Load(File.ReadAllBytes(copied));
             byte[] module;
-            using (Stream resource = app.GetManifestResourceStream("ClockNativeV7.dll")) {
-                Check(resource != null, "embedded module exists");
+            using (Stream resource = app.GetManifestResourceStream("ClockNativeV8.dll")) {
+                Check(resource != null, "embedded module ClockNativeV8.dll exists");
                 using (MemoryStream mem = new MemoryStream()) { resource.CopyTo(mem); module = mem.ToArray(); }
             }
             Check(module.Length > 10000 && module[0] == 'M' && module[1] == 'Z', "embedded module is a PE file");
+            List<string> imports = ReadImportedDlls(module);
+            foreach (string dll in imports) {
+                Check(dll.IndexOf("vcruntime", StringComparison.OrdinalIgnoreCase) < 0 &&
+                      dll.IndexOf("msvcp", StringComparison.OrdinalIgnoreCase) < 0,
+                      "embedded module must not depend on VC++ redistributable: " + dll);
+            }
             Type options = app.GetType("NativeTaskbarClock.ClockOptions", true);
             Check(Marshal.SizeOf(options) == 1296, "controller and native module ABI size");
             Type settingsType = app.GetType("NativeTaskbarClock.ClockSettings", true);
@@ -66,7 +108,7 @@ internal static class PackageTest
                 Check(icon != null, "EXE has an icon");
                 using (Bitmap bmp = icon.ToBitmap()) Check(bmp.Width >= 16 && bmp.Height >= 16, "icon renders");
             }
+            Console.WriteLine("PASS: copied single EXE, icon, embedded native module (imports: " + string.Join(", ", imports) + ") and ABI");
         } finally { if (Directory.Exists(scratch)) Directory.Delete(scratch, true); }
-        Console.WriteLine("PASS: copied single EXE, icon, embedded native module and ABI");
     }
 }

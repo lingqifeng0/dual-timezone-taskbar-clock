@@ -1,89 +1,64 @@
 # 双时区任务栏时钟 · Dual Time Zone Taskbar Clock
 
-在 Windows 11 原生任务栏时钟位置自定义两行内容，独立选择两个时区。单文件程序不需要 Windhawk；不会更改系统时区或系统文件。
-
-> **兼容性限制：本版本只针对 Windows 11 x64 构建 26200.9711 的特定任务栏组件验证。** 程序会校验 `SystemTray.dll` 的 SHA-256、模块头和调用位置；组件不匹配时拒绝启用。Windows 更新或不同电脑可能需要重新适配，不能只靠更改版本号或跳过校验来保证安全。
+在 Windows 11 原生任务栏时钟位置自定义两行内容，可分别选择两个时区、自定义日期、时间、秒数、星期、UTC 偏移和标签。单文件应用，不需要 Windhawk 或网络服务，也不更改系统时区或系统文件。
 
 ## 报毒风险
 
 ![报毒风险警告](docs/images/security-warning.svg)
 
-本程序通过向 `explorer.exe` 注入 DLL 修改 Windows 原生任务栏时钟，可能被杀毒软件识别为木马或注入行为。如果不能接受此风险，请不要运行本程序。
+本程序默认通过向 `explorer.exe` 加载内置 64 位模块 `ClockNativeV8.dll`（仅依赖 `KERNEL32.dll` 与 `ADVAPI32.dll`，无需 VC++ 运行库）修改 Windows 原生任务栏时钟，可能被杀毒软件识别为木马或注入行为。如果不能接受此风险，请不要运行本程序。
 
-## 运行效果
+## 兼容与渲染方式
 
-**设置与显示预览**：示例中上行使用纽约时间，下行使用北京时间；两个时区和每一行的内容都可以更换。
+新版采用**动态自动适配的原生任务栏挂钩**（`ClockNativeV8.dll`），不再写死特定 Windows 版本的 `SystemTray.dll` SHA-256、镜像头或固定内存偏移地址：
 
-<img src="docs/images/settings-v2.jpg" alt="新版双时区时钟设置面板及纽约、北京显示预览" width="640">
-
-**模块编辑器**：可以选择时间、秒、日期等模块并横向调整顺序。
-
-<img src="docs/images/modules-v2.jpg" alt="新版横向模块编辑器，示例包含时间与秒" width="760">
-
-截图中的显示内容可以自行调整；任务栏可用空间有限，过长内容可能被截断。
+- **原生渲染效果**：运行时动态解析 `SystemTray.dll` 的导入表（IAT）与代码段，自动定位 `GetTimeFormatEx`、`GetDateFormatEx` 及秒级调度点 `GetLocalTime`，由 Windows 11 原生 XAML 任务栏直接绘制两行内容——保持原生字体、悬停高亮、亚克力/云母透明背景，以及**任务栏时钟区域自动撑宽**、多显示器原生同步。
+- **抗常规系统更新**：Windows 11 累积更新或大版本升级后，只要 `SystemTray.dll` 仍通过相同系统 API 格式化时钟，程序即可自动适配，无需重新登记指纹或重编译（已在 Windows 11 26H2 Build 26300.9974 实测通过）。
+- **安全门禁与兜底**：加载前验证 PE 结构、间接调用目标与系统导入函数，避免与其他时钟工具冲突；退出程序或控制进程意外结束时自动还原 IAT。若未来 Windows 彻底重写任务栏底层导致原生挂钩不兼容，程序会安全拒绝修改资源管理器，并自动降级为兼容覆盖显示（`TaskbarOverlay`）。
 
 ## 功能
 
-- 上行和下行都可以从 Windows 提供的时区列表中选择，也都可以跟随系统时区。
-- 根据各地区的夏令时规则转换时间；每行都可以显示对应时区的日期。
-- 设置面板支持为两行分别选择时区、标签和模块，并调整时间及日期格式。
-- 上行和下行分别提供模块编辑器，可添加、排序、删除标签、时间、秒、日期、星期、UTC 偏移、自定义文字及空格。
-- 深色设置面板和专门设计的应用、通知区域图标。
-- 可为当前用户启用登录 Windows 后自动启动；等待尚未加载的任务栏并重试。
-- 程序在后台常驻，设置面板关闭后不必保持打开。
+- 两行分别使用系统时区或 Windows 提供的任意时区，自动遵循各自的夏令时规则。
+- 通过横向模块编辑器设置标签、时间、秒数、日期、星期、UTC 偏移、自定义文字及排列顺序。
+- 添加秒模块或在时间格式中使用秒时，仅针对验证过的时钟调度点启用约 1 秒刷新，不反复改写系统注册表。
+- 自动等待任务栏就绪，资源管理器重启后自动重新应用。
+- 支持配置迁移、通知区域菜单和当前用户登录时自动启动。
 
-默认使用系统时区和中国时间，也可以换成例如纽约和东京；不改变 Windows 的系统时区。任务栏仍为两行。添加秒模块或在时间格式中使用秒后，时钟按约一秒刷新；不显示秒时继续使用 Windows 的原有刷新节奏。
+**设置与显示预览**：
 
-## 从源码构建
+<img src="docs/images/settings-v2.jpg" alt="双时区时钟设置面板" width="640">
 
-需要 Windows x64、.NET Framework 4.x 的 64 位 C# 编译器，以及 [Zig](https://ziglang.org/download/)（已用 Zig 0.15.2 构建）。运行独立测试还需要 Python 3。
+**模块编辑器**：
 
-在项目根目录打开 PowerShell：
-
-```powershell
-.\build.ps1
-```
-
-如果 PowerShell 阻止本地脚本运行，可以仅针对这次构建执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1`。
-
-如果 `zig.exe` 不在 PATH，可以指定它的路径：
-
-```powershell
-.\build.ps1 -ZigPath 'C:\tools\zig\zig.exe'
-```
-
-生成的独立程序为 `dist\single\TimeZoneClock.exe`，复制这个 EXE 即可运行。原生模块嵌入在 EXE 中，首次启动时自动解压到当前用户的本地应用数据目录；配置也保存在该目录，不要求程序所在文件夹可写。
-
-要运行独立测试：
-
-```powershell
-.\build.ps1 -Test
-```
-
-也可以同时传入 `-ZigPath` 和 `-PythonPath`；测试默认使用 Windows Python 启动器 `py -3`，如果没有安装启动器，请用 `-PythonPath` 指定 Python 3 可执行文件。测试包含格式预览、启动选项、自动重试以及在独立测试进程中安装和恢复 DLL 钩子；测试不会对 Explorer 或真实的登录启动项操作。真实登录流程仍需在目标机器自行验证。
+<img src="docs/images/modules-v2.jpg" alt="横向模块编辑器" width="760">
 
 ## 使用
 
-1. 如有旧版正在运行，先从通知区域右键旧图标，选择“退出并恢复原时钟”。
-2. 双击 `dist\single\TimeZoneClock.exe`。第一次运行会打开设置面板；之后可以双击通知区域的图标或再次运行程序打开设置。
-3. 分别选择两个时区，设置标签、两行模板和顺序，点击“保存并应用”。Windows 任务栏可能到下一分钟才显示更新后的格式。
-4. 如需自启动，勾选“登录 Windows 时自动启动”，然后保存。要取消自启动，取消勾选并保存。移动程序前应先关闭自启动，移动后重新启用，以便更新路径。旧版的本程序启动项会在保存新版设置时迁移到新版程序。
-5. 退出时，右键通知区域的时钟图标，选择“退出并恢复原时钟”。关闭设置面板不会退出后台程序。
+1. 如旧版正在运行，先从通知区域右键旧图标，选择“退出并恢复原时钟”。
+2. 双击 `TimeZoneClock.exe`。初次运行会打开设置；此后可双击托盘图标或再次运行程序打开设置。
+3. 分别选择时区并设置两行模块，点击“保存并应用”。
+4. 需要登录后自动启动时勾选“登录 Windows 时自动启动”并保存。移动程序后请重新保存该选项，以更新启动路径。
+5. 右键托盘图标选择“退出并恢复原时钟”即可退出并还原原时钟；关闭设置面板不会退出后台程序。
 
-点击上行或下行旁的“编辑模块”打开编辑器。模块按从左到右横向排列，可以拖动调整顺序，也可以选中后点击“左移”“右移”或“删除”，预览随之更新。标签文字为空时，主界面和编辑器都不显示旧的空标签；如需添加标签，点击“＋ 标签”填写文字即可。添加模块不会自动插入空格，需要时可点击“＋ 空格”。需要 `18:44:05` 时，先添加时间再添加秒，相邻的时间与秒模块会自动用冒号连接。确认后回到设置面板，再点击“保存并应用”。
+模板支持 `%label%`、`%time%`、`%second%`、`%date%`、`%weekday%`、`%offset%`，以及用 `%%` 显示百分号。相邻的时间和秒模块会自动用冒号连接。
 
-模块的内部模板会继续保存，旧格式可以保留；需要时可从托盘菜单打开配置文件作高级编辑。`%label%` 是标签，`%time%` 是时间，`%second%` 是两位秒数，`%date%` 是日期，`%weekday%` 是星期，`%offset%` 是该行时区相对 UTC 的偏移，`%%` 显示百分号。内容过长可能被任务栏截断；时间和日期格式使用 Windows 的格式规则。
+配置保存在 `%LOCALAPPDATA%\DualZoneTaskbarClock\config.json`。换电脑时直接解压便携包并运行 `TimeZoneClock.exe`（新电脑首次运行会自动读取同目录 `config.json`；若新电脑已有配置则保留原配置），再按需在设置中勾选开机自启动。
 
-如果更换了 DLL 后提示已有不同版本的时钟模块，先退出本程序，再重启 Windows 资源管理器或重新登录，让旧 DLL 从进程中卸载。
+## 从源码构建和测试
 
-## 工作原理与限制
+需要 Windows x64、随 Windows 提供的 .NET Framework 4.x 64 位 C# 编译器，以及 Visual Studio C++ Build Tools (x64) 或 [Zig](https://ziglang.org/download/)。项目根目录执行：
 
-控制程序将项目自己的 DLL 加载进 `explorer.exe`，在经过版本和调用位置检查后替换 `SystemTray.dll` 的时间格式化导入项。需要秒数时，也会调整已验证的时钟调度调用，使它按约一秒刷新；不反复写注册表，也不修改 Windows 的秒数显示设置。退出或控制进程结束时会尝试恢复调用；为避免在线程仍可能使用 DLL 时强制卸载，DLL 可以保持加载但不再修改时钟，直到资源管理器退出。由于依赖未公开的任务栏内部细节，系统更新可能使它停止工作，也可能与其他时钟修改工具冲突。
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
+```
 
-启用登录自启动时，程序为当前用户写入 Windows `Run` 注册表项；配置和自动提取的 DLL 保存在 `%LOCALAPPDATA%\DualZoneTaskbarClock` 下。它不需要网络服务。
+生成的独立单文件程序是 `dist\single\TimeZoneClock.exe`。独立测试覆盖：
+- 时区与夏令时换算、模板解析与模块编辑器、配置迁移与防篡改缓存；
+- `clock_hook.c` 动态 PE/IAT 扫描、调度点识别隔离（含针对本机真实 `SystemTray.dll` 的只读发现测试）；
+- 独立子进程远程加载、控制进程退出自动还原 IAT 与重启恢复；
+- 单文件打包、ABI 大小校验及零 VC++ 运行库依赖检查。
 
 ## 致谢与许可证
 
-Windows 任务栏时钟相关研究参考了 [m417z 的 Windhawk Taskbar Clock Customization](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-clock-customization.wh.cpp)，该项目以 GPLv3 发布；本项目运行时不依赖 Windhawk。
-
-本项目以 [GNU General Public License v3.0](LICENSE) 发布。
+Windows 任务栏时钟相关研究参考了 [m417z 的 Windhawk Taskbar Clock Customization](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-clock-customization.wh.cpp)。本项目以 [GNU General Public License v3.0](LICENSE) 发布。
